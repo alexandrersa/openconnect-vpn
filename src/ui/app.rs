@@ -13,17 +13,14 @@ use zeroize::Zeroizing;
 use crate::{
     application::{SessionStatus, VpnBackend, VpnBackendError, VpnBackendResult, VpnSession},
     domain::{
-        ConnectionState, CredentialError, Credentials, PrimaryAction, ServerAddress, Username,
-        VpnProtocol, primary_action_for,
+        ConnectionOptions, ConnectionState, CredentialError, Credentials, PrimaryAction,
+        ServerAddress, Username, VpnProtocol, primary_action_for,
     },
     i18n::Language,
     ui::{
-        colors::{
-            CARD_SURFACE, DANGER_RED, DISABLED_GRAY, SUCCESS_GREEN, TEXT_PRIMARY, TEXT_SECONDARY,
-            WHITE_SMOKE,
-        },
-        theme::{FORM_WIDTH, app_theme},
-        widgets::{centered_action_button, centered_label, draw_connection_status},
+        colors::{Palette, palette_for},
+        theme::{FORM_WIDTH, app_theme, configure_fonts},
+        widgets::{draw_status, field_error, primary_button, section_label},
     },
 };
 
@@ -59,9 +56,15 @@ pub struct VpnApp {
     backend: Arc<dyn VpnBackend>,
     server: String,
     protocol: VpnProtocol,
+    auth_group: String,
+    server_cert: String,
+    certificate: String,
+    ssl_key: String,
     username: String,
     password: Zeroizing<String>,
+    show_password: bool,
     language: Language,
+    cjk_fonts_loaded: bool,
     state: ConnectionState,
     detail: StatusDetail,
     worker: Option<Receiver<WorkerMessage>>,
@@ -77,9 +80,15 @@ impl VpnApp {
             backend,
             server: String::new(),
             protocol: VpnProtocol::default(),
+            auth_group: String::new(),
+            server_cert: String::new(),
+            certificate: String::new(),
+            ssl_key: String::new(),
             username: String::new(),
             password: Zeroizing::new(String::new()),
+            show_password: false,
             language: Language::default(),
+            cjk_fonts_loaded: false,
             state: if connected {
                 ConnectionState::Connected
             } else {
@@ -113,6 +122,13 @@ impl VpnApp {
         }
     }
 
+    /// Asks the backend to abort an in-flight connection attempt. Safe to call
+    /// repeatedly; the backend keeps the signal until the next `connect`.
+    fn request_cancel(&mut self) {
+        self.backend.request_cancel();
+        self.detail = StatusDetail::Message(StatusMessage::ClosingTunnel);
+    }
+
     fn connect(&mut self) {
         let server = match ServerAddress::parse(&self.server) {
             Ok(server) => server,
@@ -141,10 +157,14 @@ impl VpnApp {
         }
 
         let password = std::mem::replace(&mut self.password, Zeroizing::new(String::new()));
-        let credentials = match Credentials::new(server, self.protocol, username, password) {
-            Ok(credentials) => credentials,
-            Err(error) => return self.show_credential_error(error),
-        };
+        let options = ConnectionOptions::with_auth_group(&self.auth_group)
+            .and_server_cert(&self.server_cert)
+            .and_certificate(&self.certificate, &self.ssl_key);
+        let credentials =
+            match Credentials::with_options(server, self.protocol, username, password, options) {
+                Ok(credentials) => credentials,
+                Err(error) => return self.show_credential_error(error),
+            };
 
         let backend = Arc::clone(&self.backend);
         let (sender, receiver) = mpsc::channel();
@@ -302,6 +322,19 @@ impl App for VpnApp {
         self.handle_worker_messages();
         self.refresh_state();
 
+        if self.language.needs_cjk() && !self.cjk_fonts_loaded {
+            configure_fonts(ctx, true);
+            self.cjk_fonts_loaded = true;
+        }
+
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        let escape_pressed = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        if self.state == ConnectionState::Connecting
+            && (escape_pressed || (close_requested && self.worker.is_some()))
+        {
+            self.request_cancel();
+        }
+
         if ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
             self.run_primary_action();
         }
@@ -310,16 +343,25 @@ impl App for VpnApp {
             self.state,
             ConnectionState::Connecting | ConnectionState::Disconnecting
         ) {
+            // Animate the spinner and poll the worker quickly while it runs.
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else {
+        } else if self.active_session.is_some() || self.state == ConnectionState::Connected {
+            // Keep checking an established tunnel for unexpected exits.
             ctx.request_repaint_after(POLL_INTERVAL);
         }
+        // Otherwise the app is idle: repaint only on real input events.
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            let palette = palette_for(ui.visuals().dark_mode);
             let background_rect = ui.max_rect();
             egui::Image::new(egui::include_image!("../../assets/security-background.svg"))
                 .fit_to_exact_size(background_rect.size())
                 .paint_at(ui, background_rect);
+
+            if palette.background_overlay != egui::Color32::TRANSPARENT {
+                ui.painter()
+                    .rect_filled(background_rect, 0.0, palette.background_overlay);
+            }
         });
 
         egui::Area::new(egui::Id::new("openconnect-vpn-card"))
@@ -336,11 +378,12 @@ impl App for VpnApp {
 
 impl VpnApp {
     fn render_language_selector(&mut self, ui: &mut egui::Ui) {
+        let palette = palette_for(ui.visuals().dark_mode);
         let text = self.language.catalog();
-        let theme = app_theme();
+        let theme = app_theme(palette);
 
         egui::Frame::new()
-            .fill(CARD_SURFACE)
+            .fill(palette.card)
             .stroke(theme.stroke)
             .corner_radius(10.0)
             .inner_margin(egui::Margin::symmetric(9, 4))
@@ -349,7 +392,7 @@ impl VpnApp {
                     ui.label(
                         egui::RichText::new(text.language)
                             .small()
-                            .color(TEXT_SECONDARY),
+                            .color(palette.text_secondary),
                     );
                     let selected_language = self.language;
                     egui::ComboBox::from_id_salt("application-language-choice")
@@ -371,66 +414,57 @@ impl VpnApp {
     }
 
     fn render_card(&mut self, ui: &mut egui::Ui) {
+        let palette = palette_for(ui.visuals().dark_mode);
         let text = self.language.catalog();
-        let theme = app_theme();
+        let theme = app_theme(palette);
+        let credential_error = match &self.detail {
+            StatusDetail::CredentialError(error) => Some(*error),
+            _ => None,
+        };
 
         egui::Frame::new()
-            .fill(CARD_SURFACE)
+            .fill(palette.card)
             .stroke(theme.stroke)
             .shadow(egui::Shadow {
                 offset: [0, 14],
                 blur: 30,
                 spread: 0,
-                color: egui::Color32::from_rgba_unmultiplied(18, 32, 24, 66),
+                color: palette.shadow,
             })
             .corner_radius(theme.corner_radius)
             .inner_margin(egui::Margin::symmetric(34, 26))
             .show(ui, |ui| {
                 ui.set_width(FORM_WIDTH);
 
-                centered_label(
-                    ui,
-                    FORM_WIDTH,
-                    34.0,
-                    egui::RichText::new("OpenConnect VPN")
-                        .strong()
-                        .text_style(egui::TextStyle::Heading)
-                        .color(SUCCESS_GREEN),
-                );
-                ui.add_space(4.0);
-                centered_label(
-                    ui,
-                    FORM_WIDTH,
-                    20.0,
-                    egui::RichText::new(text.subtitle).color(TEXT_SECONDARY),
-                );
-                ui.add_space(22.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("OpenConnect VPN")
+                            .strong()
+                            .text_style(egui::TextStyle::Heading)
+                            .color(palette.success),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(text.subtitle).color(palette.text_secondary));
+                });
+                ui.add_space(20.0);
 
                 let busy = self.is_busy();
-                ui.add_enabled_ui(!busy && self.state != ConnectionState::Connected, |ui| {
-                    centered_label(
-                        ui,
-                        FORM_WIDTH,
-                        18.0,
-                        egui::RichText::new(text.server)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.server)
-                            .hint_text(text.server_hint)
-                            .horizontal_align(egui::Align::Center)
-                            .desired_width(FORM_WIDTH),
-                    );
-                    ui.add_space(12.0);
-                    centered_label(
-                        ui,
-                        FORM_WIDTH,
-                        18.0,
-                        egui::RichText::new(text.protocol)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
+                let editable = !busy && self.state != ConnectionState::Connected;
+
+                section_label(ui, palette, text.server);
+                ui.add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(&mut self.server)
+                        .hint_text(text.server_hint)
+                        .desired_width(FORM_WIDTH),
+                );
+                if let Some(error) = server_credential_error(credential_error) {
+                    field_error(ui, palette, text.credential_error(error));
+                }
+                ui.add_space(10.0);
+
+                section_label(ui, palette, text.protocol);
+                ui.add_enabled_ui(editable, |ui| {
                     egui::ComboBox::from_id_salt("vpn-protocol")
                         .width(FORM_WIDTH)
                         .height(320.0)
@@ -440,103 +474,168 @@ impl VpnApp {
                                 ui.selectable_value(&mut self.protocol, protocol, protocol.label());
                             }
                         });
-                    ui.add_space(12.0);
-                    centered_label(
-                        ui,
-                        FORM_WIDTH,
-                        18.0,
-                        egui::RichText::new(text.username)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.username)
-                            .hint_text(text.username_hint)
-                            .horizontal_align(egui::Align::Center)
-                            .desired_width(FORM_WIDTH),
-                    );
-                    ui.add_space(12.0);
-                    centered_label(
-                        ui,
-                        FORM_WIDTH,
-                        18.0,
-                        egui::RichText::new(text.password)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut *self.password)
-                            .password(true)
-                            .hint_text(text.password_hint)
-                            .horizontal_align(egui::Align::Center)
-                            .desired_width(FORM_WIDTH),
-                    );
                 });
+                ui.add_space(10.0);
+
+                section_label(ui, palette, text.auth_group);
+                ui.add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(&mut self.auth_group)
+                        .hint_text(text.auth_group_hint)
+                        .desired_width(FORM_WIDTH),
+                );
+                ui.add_space(10.0);
+
+                section_label(ui, palette, text.server_cert);
+                ui.add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(&mut self.server_cert)
+                        .hint_text(text.server_cert_hint)
+                        .desired_width(FORM_WIDTH),
+                );
+                ui.add_space(10.0);
+
+                section_label(ui, palette, text.certificate);
+                ui.add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(&mut self.certificate)
+                        .hint_text(text.certificate_hint)
+                        .desired_width(FORM_WIDTH),
+                );
+                ui.add_space(10.0);
+
+                section_label(ui, palette, text.ssl_key);
+                ui.add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(&mut self.ssl_key)
+                        .hint_text(text.ssl_key_hint)
+                        .desired_width(FORM_WIDTH),
+                );
+                ui.add_space(10.0);
+
+                section_label(ui, palette, text.username);
+                ui.add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(&mut self.username)
+                        .hint_text(text.username_hint)
+                        .desired_width(FORM_WIDTH),
+                );
+                if let Some(error) = username_credential_error(credential_error) {
+                    field_error(ui, palette, text.credential_error(error));
+                }
+                ui.add_space(10.0);
+
+                section_label(ui, palette, text.password);
+                ui.add_enabled(
+                    editable,
+                    egui::TextEdit::singleline(&mut *self.password)
+                        .password(!self.show_password)
+                        .hint_text(text.password_hint)
+                        .desired_width(FORM_WIDTH),
+                );
+                if editable {
+                    ui.checkbox(&mut self.show_password, text.show_password);
+                }
+                if let Some(error) = password_credential_error(credential_error) {
+                    field_error(ui, palette, text.credential_error(error));
+                }
 
                 ui.add_space(16.0);
                 let detail = self.detail_text();
-                draw_connection_status(
+                draw_status(
                     ui,
+                    palette,
                     text.connection_state(self.state),
                     self.state,
                     &detail,
+                    busy,
                     FORM_WIDTH,
                 );
-                ui.add_space(18.0);
-                self.action_button_rect = None;
-                self.render_primary_button(ui, busy);
 
-                ui.add_space(17.0);
+                ui.add_space(16.0);
+                self.action_button_rect = None;
+                self.render_primary_button(ui, palette, busy);
+
+                ui.add_space(16.0);
                 ui.separator();
                 ui.add_space(7.0);
-                centered_label(
-                    ui,
-                    FORM_WIDTH,
-                    30.0,
-                    egui::RichText::new(text.security_notice)
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new(text.security_notice)
+                            .small()
+                            .color(palette.text_secondary),
+                    );
+                });
             });
     }
 
-    fn render_primary_button(&mut self, ui: &mut egui::Ui, busy: bool) {
+    fn render_primary_button(&mut self, ui: &mut egui::Ui, palette: &Palette, busy: bool) {
         let text = self.language.catalog();
-        let response = match self.state {
-            ConnectionState::Connected => centered_action_button(
-                ui,
+        let (enabled, label, fill, text_color, cancels) = match self.state {
+            ConnectionState::Connected => (
                 !busy,
-                FORM_WIDTH,
-                egui::RichText::new(text.disconnect)
-                    .strong()
-                    .color(WHITE_SMOKE),
-                DANGER_RED,
-            ),
-            ConnectionState::Connecting | ConnectionState::Disconnecting => centered_action_button(
-                ui,
+                text.disconnect,
+                palette.danger,
+                palette.on_accent,
                 false,
-                FORM_WIDTH,
-                egui::RichText::new(text.wait)
-                    .strong()
-                    .color(TEXT_SECONDARY),
-                DISABLED_GRAY,
             ),
-            ConnectionState::Disconnected | ConnectionState::Error => centered_action_button(
-                ui,
+            ConnectionState::Connecting => (
                 true,
-                FORM_WIDTH,
-                egui::RichText::new(text.connect)
-                    .strong()
-                    .color(WHITE_SMOKE),
-                SUCCESS_GREEN,
+                text.cancel,
+                palette.input_active,
+                palette.text_primary,
+                true,
+            ),
+            ConnectionState::Disconnecting => (
+                false,
+                text.wait,
+                palette.disabled,
+                palette.text_secondary,
+                false,
+            ),
+            ConnectionState::Disconnected | ConnectionState::Error => (
+                true,
+                text.connect,
+                palette.success,
+                palette.on_accent,
+                false,
             ),
         };
 
+        let response = primary_button(
+            ui,
+            enabled,
+            FORM_WIDTH,
+            egui::RichText::new(label).strong().color(text_color),
+            fill,
+        );
+
         self.action_button_rect = Some(response.rect);
         if response.clicked() {
-            self.run_primary_action();
+            if cancels {
+                self.request_cancel();
+            } else {
+                self.run_primary_action();
+            }
         }
     }
+}
+
+fn server_credential_error(error: Option<CredentialError>) -> Option<CredentialError> {
+    error.filter(|error| {
+        matches!(
+            error,
+            CredentialError::EmptyServer | CredentialError::InvalidServer
+        )
+    })
+}
+
+fn username_credential_error(error: Option<CredentialError>) -> Option<CredentialError> {
+    error.filter(|error| matches!(error, CredentialError::EmptyUsername))
+}
+
+fn password_credential_error(error: Option<CredentialError>) -> Option<CredentialError> {
+    error.filter(|error| matches!(error, CredentialError::EmptyPassword))
 }
 
 #[cfg(test)]
@@ -551,6 +650,7 @@ mod tests {
     #[derive(Default)]
     struct FakeBackend {
         connected: bool,
+        cancel_requests: std::sync::atomic::AtomicUsize,
     }
 
     impl VpnBackend for FakeBackend {
@@ -579,6 +679,11 @@ mod tests {
         }
 
         fn clear_state(&self) {}
+
+        fn request_cancel(&self) {
+            self.cancel_requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     fn test_app() -> VpnApp {
@@ -594,6 +699,54 @@ mod tests {
         assert_eq!(
             app.detail_text(),
             "Enter the server, username, and password to start."
+        );
+    }
+
+    #[test]
+    fn given_connecting_state_when_requesting_cancel_then_backend_is_signalled() {
+        let backend = Arc::new(FakeBackend::default());
+        let mut app = VpnApp::new(backend.clone());
+        app.state = ConnectionState::Connecting;
+
+        app.request_cancel();
+
+        assert_eq!(
+            backend
+                .cancel_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[test]
+    fn given_connecting_state_when_escape_is_pressed_then_cancellation_starts() {
+        let backend = Arc::new(FakeBackend::default());
+        let mut app = VpnApp::new(backend.clone());
+        app.state = ConnectionState::Connecting;
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 640.0));
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: Some(egui::Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.update(ctx, &mut frame),
+        );
+
+        assert_eq!(
+            backend
+                .cancel_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
     }
 

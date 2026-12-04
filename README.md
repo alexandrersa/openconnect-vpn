@@ -91,6 +91,9 @@ The project uses `domain`, `application`, `infrastructure`, and `ui` layers, wit
 
 ## Documentation
 
+- [Action Plan](docs/ACTION_PLAN.md)
+- [Glossary](GLOSSARY.md)
+- [Connection Flow Spec](docs/CONNECTION_FLOW.md)
 - [User Guide](docs/USER_GUIDE.md)
 - [Build and Release](docs/BUILD_AND_RELEASE.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)

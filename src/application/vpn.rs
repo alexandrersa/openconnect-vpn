@@ -28,6 +28,11 @@ pub trait VpnBackend: Send + Sync {
     fn connect(&self, credentials: Credentials) -> VpnBackendResult<Box<dyn VpnSession>>;
     fn disconnect(&self, pid: u32) -> VpnBackendResult<()>;
     fn clear_state(&self);
+
+    /// Requests cancellation of an in-flight connection attempt.
+    ///
+    /// Backends that cannot interrupt a running attempt keep the default no-op.
+    fn request_cancel(&self) {}
 }
 
 pub trait VpnSession: Send {
